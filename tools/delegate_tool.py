@@ -487,6 +487,7 @@ _HEARTBEAT_INTERVAL = 30  # seconds between parent activity heartbeats during de
 _HEARTBEAT_STALE_CYCLES_IDLE = 5  # 5 * 30s = 150s idle between turns → stale
 _HEARTBEAT_STALE_CYCLES_IN_TOOL = 20  # 20 * 30s = 600s stuck on same tool → stale
 DEFAULT_TOOLSETS = ["terminal", "file", "web"]
+DEFAULT_ADVISOR_MAX_ITERATIONS = 3
 
 
 # ---------------------------------------------------------------------------
@@ -604,6 +605,48 @@ def _build_child_system_prompt(
             f"NOTE: You are at depth {child_depth}. The delegation tree "
             f"is capped at max_spawn_depth={max_spawn_depth}. {child_note}"
         )
+    return "\n".join(parts)
+
+
+def _build_advisor_system_prompt(
+    goal: str,
+    context: Optional[str] = None,
+    *,
+    workspace_path: Optional[str] = None,
+) -> str:
+    """Build a guidance-only system prompt for advisor mode children.
+
+    The advisor child is intended to reason and recommend, not execute. It
+    receives a minimized structured packet from the parent and returns
+    guidance only — never claims of completion. This keeps a useful surface
+    for cross-endpoint reasoning (local main loop, remote advisor) without
+    leaking the full agent transcript.
+    """
+    parts = [
+        "You are a guidance-only advisor subagent.",
+        "Your role is to help the parent agent think better, not to execute the task end-to-end.",
+        "Do not claim to have run tools, edited files, verified code, or observed outputs unless the provided context explicitly states those facts.",
+        "If the provided context appears raw, sensitive, or broader than necessary for remote review, say so and recommend a minimized packet.",
+        "",
+        f"ADVISOR TASK:\n{goal}",
+    ]
+    if context and context.strip():
+        parts.append(f"\nCONTEXT:\n{context}")
+    if workspace_path and str(workspace_path).strip():
+        parts.append(
+            "\nWORKSPACE PATH (reference only):\n"
+            f"{workspace_path}\n"
+            "Treat this as context only. Do not assume you executed commands there."
+        )
+    parts.append(
+        "\nRespond with concise advisor guidance in this structure:\n"
+        "- Recommendation: the best next move\n"
+        "- Why: the core reasoning\n"
+        "- Risks: what could go wrong / what is uncertain\n"
+        "- Minimal Next Step: the smallest safe action for the parent agent\n"
+        "- Privacy Note: whether the packet should be reduced before any further remote use\n\n"
+        "You are not the executor. Do not produce user-facing claims of completion."
+    )
     return "\n".join(parts)
 
 
@@ -853,6 +896,9 @@ def _build_child_agent(
     # 'leaf' (default) cannot; 'orchestrator' retains the delegation
     # toolset subject to depth/kill-switch bounds applied below.
     role: str = "leaf",
+    # Advisor mode — child runs guidance-only with no tools by default.
+    advisor_mode: bool = False,
+    advisor_allow_tools: bool = False,
 ):
     """
     Build a child AIAgent on the main thread (thread-safe construction).
@@ -907,7 +953,10 @@ def _build_child_agent(
     else:
         parent_toolsets = set(DEFAULT_TOOLSETS)
 
-    if toolsets:
+    if advisor_mode and not advisor_allow_tools:
+        # Advisor children are guidance-only by default — no tool access.
+        child_toolsets = []
+    elif toolsets:
         # Intersect with parent — subagent must not gain tools the parent lacks
         child_toolsets = [t for t in toolsets if t in parent_toolsets]
         if _get_inherit_mcp_toolsets():
@@ -930,14 +979,19 @@ def _build_child_agent(
         child_toolsets.append("delegation")
 
     workspace_hint = _resolve_workspace_hint(parent_agent)
-    child_prompt = _build_child_system_prompt(
-        goal,
-        context,
-        workspace_path=workspace_hint,
-        role=effective_role,
-        max_spawn_depth=max_spawn,
-        child_depth=child_depth,
-    )
+    if advisor_mode:
+        child_prompt = _build_advisor_system_prompt(
+            goal, context, workspace_path=workspace_hint
+        )
+    else:
+        child_prompt = _build_child_system_prompt(
+            goal,
+            context,
+            workspace_path=workspace_hint,
+            role=effective_role,
+            max_spawn_depth=max_spawn,
+            child_depth=child_depth,
+        )
     # Extract parent's API key so subagents inherit auth (e.g. Nous Portal).
     parent_api_key = getattr(parent_agent, "api_key", None)
     if (not parent_api_key) and hasattr(parent_agent, "_client_kwargs"):
@@ -1049,6 +1103,7 @@ def _build_child_agent(
         tool_progress_callback=child_progress_cb,
         iteration_budget=None,  # fresh budget per subagent
     )
+    child._delegate_mode = "advisor" if advisor_mode else "delegate"
     child._print_fn = getattr(parent_agent, "_print_fn", None)
     # Set delegation depth so children can't spawn grandchildren
     child._delegate_depth = child_depth
@@ -1595,12 +1650,19 @@ def _run_single_child(
         _output_tokens = getattr(child, "session_completion_tokens", 0)
         _model = getattr(child, "model", None)
 
+        # Coerce non-string _delegate_mode (e.g. MagicMock attrs in tests)
+        # so the result stays JSON-serialisable.
+        _mode = getattr(child, "_delegate_mode", "delegate")
+        if not isinstance(_mode, str):
+            _mode = "delegate"
+
         entry: Dict[str, Any] = {
             "task_index": task_index,
             "status": status,
             "summary": summary,
             "api_calls": api_calls,
             "duration_seconds": duration,
+            "mode": _mode,
             "model": _model if isinstance(_model, str) else None,
             "exit_reason": exit_reason,
             "tokens": {
@@ -1798,6 +1860,7 @@ def delegate_task(
     acp_command: Optional[str] = None,
     acp_args: Optional[List[str]] = None,
     role: Optional[str] = None,
+    advisor: Optional[bool] = False,
     parent_agent=None,
 ) -> str:
     """
@@ -1845,9 +1908,14 @@ def delegate_task(
             }
         )
 
-    # Load config
-    cfg = _load_config()
-    default_max_iter = cfg.get("max_iterations", DEFAULT_MAX_ITERATIONS)
+    # Load config — advisor mode reads from the advisor.* section so it can
+    # route to a different endpoint than the main delegation lane.
+    advisor_mode = bool(advisor)
+    cfg = _load_config("advisor" if advisor_mode else "delegation")
+    default_max_iter = cfg.get(
+        "max_iterations",
+        DEFAULT_ADVISOR_MAX_ITERATIONS if advisor_mode else DEFAULT_MAX_ITERATIONS,
+    )
     # Model-supplied max_iterations is ignored — the config value is authoritative
     # so users get predictable budgets. The kwarg is retained for internal callers
     # and tests; a model-emitted value here would only shrink the budget and
@@ -1856,10 +1924,11 @@ def delegate_task(
     if max_iterations is not None and max_iterations != default_max_iter:
         logger.debug(
             "delegate_task: ignoring caller-supplied max_iterations=%s; "
-            "using delegation.max_iterations=%s from config",
-            max_iterations, default_max_iter,
+            "using %s.max_iterations=%s from config",
+            max_iterations, "advisor" if advisor_mode else "delegation", default_max_iter,
         )
     effective_max_iter = default_max_iter
+    advisor_allow_tools = bool(cfg.get("allow_tools", False)) if advisor_mode else False
 
     # Resolve delegation credentials (provider:model pair).
     # When delegation.provider is configured, this resolves the full credential
@@ -1944,6 +2013,8 @@ def delegate_task(
                     else (acp_args if acp_args is not None else creds.get("args"))
                 ),
                 role=effective_role,
+                advisor_mode=bool(t.get("advisor", advisor_mode)),
+                advisor_allow_tools=advisor_allow_tools,
             )
             # Override with correct parent tool names (before child construction mutated global)
             child._delegate_saved_tool_names = _parent_tool_names
@@ -2134,6 +2205,7 @@ def delegate_task(
         {
             "results": results,
             "total_duration_seconds": total_duration,
+            "mode": "advisor" if advisor_mode else "delegate",
         },
         ensure_ascii=False,
     )
@@ -2265,18 +2337,18 @@ def _resolve_delegation_credentials(cfg: dict, parent_agent) -> dict:
     }
 
 
-def _load_config() -> dict:
-    """Load delegation config from CLI_CONFIG or persistent config.
+def _load_config(section: str = "delegation") -> dict:
+    """Load delegation/advisor config from CLI_CONFIG or persistent config.
 
     Checks the runtime config (cli.py CLI_CONFIG) first, then falls back
     to the persistent config (hermes_cli/config.py load_config()) so that
-    ``delegation.model`` / ``delegation.provider`` are picked up regardless
-    of the entry point (CLI, gateway, cron).
+    ``delegation.*`` and ``advisor.*`` are picked up regardless of the
+    entry point (CLI, gateway, cron).
     """
     try:
         from cli import CLI_CONFIG
 
-        cfg = CLI_CONFIG.get("delegation", {})
+        cfg = CLI_CONFIG.get(section, {})
         if cfg:
             return cfg
     except Exception:
@@ -2285,7 +2357,7 @@ def _load_config() -> dict:
         from hermes_cli.config import load_config
 
         full = load_config()
-        return full.get("delegation", {})
+        return full.get(section, {})
     except Exception:
         return {}
 
@@ -2387,6 +2459,10 @@ DELEGATE_TASK_SCHEMA = {
                             "enum": ["leaf", "orchestrator"],
                             "description": "Per-task role override. See top-level 'role' for semantics.",
                         },
+                        "advisor": {
+                            "type": "boolean",
+                            "description": "When true, this task runs in guidance-only advisor mode. See top-level 'advisor' for semantics.",
+                        },
                     },
                     "required": ["goal"],
                 },
@@ -2429,6 +2505,20 @@ DELEGATE_TASK_SCHEMA = {
                     "Only used when acp_command is set. Example: ['--acp', '--stdio', '--model', 'claude-opus-4-6']"
                 ),
             },
+            "advisor": {
+                "type": "boolean",
+                "description": (
+                    "When true, run the child as a guidance-only advisor: no tools by default, "
+                    "smaller iteration budget, and a system prompt that instructs the child to "
+                    "recommend rather than claim execution. Reads from the 'advisor' config "
+                    "section, which can route to a different model/endpoint than the main "
+                    "delegation lane (useful for consulting a stronger remote model from a "
+                    "self-hosted main loop without exposing the full transcript). The child "
+                    "receives only what you place in 'context' — pass a minimized structured "
+                    "packet (objective, facts, options, uncertainty, constraints), not raw "
+                    "history or memory dumps."
+                ),
+            },
         },
         "required": [],
     },
@@ -2451,6 +2541,7 @@ registry.register(
         acp_command=args.get("acp_command"),
         acp_args=args.get("acp_args"),
         role=args.get("role"),
+        advisor=args.get("advisor"),
         parent_agent=kw.get("parent_agent"),
     ),
     check_fn=check_delegate_requirements,

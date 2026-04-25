@@ -794,6 +794,23 @@ DEFAULT_CONFIG = {
         "subagent_auto_approve": False,
     },
 
+    # Advisor mode — a guidance-only subagent lane. Unlike normal delegation,
+    # advisor children reason and recommend rather than execute. By default
+    # they run with no tools and a small iteration budget. The separate
+    # provider/base_url fields let the advisor child route to a *different*
+    # endpoint than the main agent loop — useful for self-hosted setups that
+    # want to keep the main loop on a small local model and consult a stronger
+    # remote model only for hard judgment calls, without exposing the full
+    # transcript.
+    "advisor": {
+        "model": "",       # e.g. "gpt-5.4" (empty = inherit parent model)
+        "provider": "",    # e.g. "openai-codex" (empty = inherit parent provider + credentials)
+        "base_url": "",    # direct OpenAI-compatible endpoint for advisor calls
+        "api_key": "",     # API key for advisor.base_url (falls back to OPENAI_API_KEY)
+        "max_iterations": 3,
+        "allow_tools": False,
+    },
+
     # Ephemeral prefill messages file — JSON list of {role, content} dicts
     # injected at the start of every API call for few-shot priming.
     # Never saved to sessions, logs, or trajectories.
@@ -1004,7 +1021,7 @@ DEFAULT_CONFIG = {
     },
 
     # Config schema version - bump this when adding new required fields
-    "_config_version": 22,
+    "_config_version": 23,
 }
 
 # =============================================================================
@@ -2234,7 +2251,7 @@ def check_config_version() -> Tuple[int, int]:
 _KNOWN_ROOT_KEYS = {
     "_config_version", "model", "providers", "fallback_model",
     "fallback_providers", "credential_pool_strategies", "toolsets",
-    "agent", "terminal", "display", "compression", "delegation",
+    "agent", "terminal", "display", "compression", "delegation", "advisor",
     "auxiliary", "custom_providers", "context", "memory", "gateway",
     "sessions",
 }

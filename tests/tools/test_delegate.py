@@ -26,6 +26,7 @@ from tools.delegate_tool import (
     MAX_DEPTH,
     check_delegate_requirements,
     delegate_task,
+    _build_advisor_system_prompt,
     _build_child_agent,
     _build_child_progress_callback,
     _build_child_system_prompt,
@@ -69,6 +70,7 @@ class TestDelegateRequirements(unittest.TestCase):
         self.assertIn("tasks", props)
         self.assertIn("context", props)
         self.assertIn("toolsets", props)
+        self.assertIn("advisor", props)
         # max_iterations is intentionally NOT exposed to the model — it's
         # config-authoritative via delegation.max_iterations so users get
         # predictable budgets.
@@ -91,6 +93,20 @@ class TestChildSystemPrompt(unittest.TestCase):
 
     def test_empty_context_ignored(self):
         prompt = _build_child_system_prompt("Do something", "  ")
+        self.assertNotIn("CONTEXT", prompt)
+
+
+class TestAdvisorSystemPrompt(unittest.TestCase):
+    def test_advisor_prompt_shape(self):
+        prompt = _build_advisor_system_prompt("Review approach", "Private context summary")
+        self.assertIn("guidance-only advisor", prompt)
+        self.assertIn("Review approach", prompt)
+        self.assertIn("Private context summary", prompt)
+        self.assertIn("Recommendation:", prompt)
+        self.assertIn("Privacy Note:", prompt)
+
+    def test_advisor_prompt_omits_empty_context(self):
+        prompt = _build_advisor_system_prompt("Review approach", "  ")
         self.assertNotIn("CONTEXT", prompt)
 
 
@@ -224,6 +240,33 @@ class TestDelegateTask(unittest.TestCase):
 
             delegate_task(goal="Test depth", parent_agent=parent)
             self.assertEqual(mock_child._delegate_depth, 1)
+
+    def test_advisor_mode_disables_tools_and_marks_response(self):
+        """Advisor children run with no tools and the aggregate response is tagged."""
+        parent = _make_mock_parent(depth=0)
+
+        with patch("run_agent.AIAgent") as MockAgent:
+            mock_child = MagicMock()
+            mock_child.run_conversation.return_value = {
+                "final_response": "Recommendation: do X",
+                "completed": True,
+                "api_calls": 1,
+            }
+            MockAgent.return_value = mock_child
+
+            result = json.loads(
+                delegate_task(
+                    goal="Review approach",
+                    context="objective only, no transcript",
+                    advisor=True,
+                    parent_agent=parent,
+                )
+            )
+
+            self.assertEqual(result["mode"], "advisor")
+            _, kwargs = MockAgent.call_args
+            self.assertEqual(kwargs["enabled_toolsets"], [])
+            self.assertIn("guidance-only advisor", kwargs["ephemeral_system_prompt"])
 
     def test_active_children_tracking(self):
         """Verify children are registered/unregistered for interrupt propagation."""
